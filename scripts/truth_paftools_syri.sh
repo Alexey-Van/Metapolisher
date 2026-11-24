@@ -37,11 +37,15 @@ if [ ! -s "$SYRI_VCF" ]; then
     exit 1
 fi
 
-PAFTOOLS="$(command -v paftools.js || true)"
-if [ -z "$PAFTOOLS" ]; then
+if ! PAFTOOLS="$(command -v paftools.js)"; then
     echo "ERROR: paftools.js is not available on PATH" >&2
     exit 1
 fi
+if [ ! -r "$PAFTOOLS" ]; then
+    printf 'ERROR: paftools.js is not readable: <%q>\n' "$PAFTOOLS" >&2
+    exit 1
+fi
+printf 'Using paftools.js: <%q>\n' "$PAFTOOLS"
 
 echo "[*] Calling assembly variants with paftools..."
 sort -k6,6 -k8,8n "${PREFIX}.paf" > "${PREFIX}.sorted.paf"
