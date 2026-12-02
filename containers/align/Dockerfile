@@ -29,6 +29,7 @@ RUN micromamba create -y -n align \
     samtools=1.25 \
     bcftools=1.25 \
     pysam=0.24.1 \
+    whatshap \
     meryl=1.4.2 \
     minimap2=2.31 \
     winnowmap=2.03 \

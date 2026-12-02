@@ -61,9 +61,11 @@ awk 'BEGIN { FS=OFS="\t" }
 ' "${PREFIX}.syri.reheader.vcf" \
     | bcftools norm -f "$REF" -m -both -Ou \
     | bcftools sort -Oz -o "${PREFIX}.syri.sorted.vcf.gz"
+bcftools index -f "${PREFIX}.syri.sorted.vcf.gz"
 
 bcftools norm -f "$REF" -m -both "${PREFIX}.paftools.vcf" -Ou \
     | bcftools sort -Oz -o "${PREFIX}.paftools.sorted.vcf.gz"
+bcftools index -f "${PREFIX}.paftools.sorted.vcf.gz"
 
 bcftools concat -a -d exact -Oz \
     -o "${PREFIX}.truth.concat.vcf.gz" \

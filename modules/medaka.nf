@@ -12,6 +12,7 @@ process MEDAKA {
         path reads, arity: '1..*'
 
     output:
+        path "medaka.vcf", emit: vcf
         path "medaka_output/**", emit: medaka_results
 
     script:
@@ -41,6 +42,20 @@ process MEDAKA {
         -o medaka_output \
         -t \${THREADS}
 
-    echo "[MEDAKA] Finished"
+    minimap2 \
+        --cs \
+        -cx asm5 \
+        ${draft} \
+        medaka_output/consensus.fasta \
+        > medaka.paf
+
+    sort -k6,6 -k8,8n medaka.paf > medaka.sorted.paf
+
+    paftools.js call \
+        -f ${draft} \
+        medaka.sorted.paf \
+        > medaka.vcf
+
+    echo "[MEDAKA] Consensus and variant VCF finished"
     """
 }

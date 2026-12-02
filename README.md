@@ -74,12 +74,19 @@ sample_R1_002.fastq.gz    sample_R2_002.fastq.gz
 sample_1.fq.gz            sample_2.fq.gz
 ```
 
-Create a FASTA index for the draft and, in diploid mode, both haplotype assemblies. The `.fai` must be beside the FASTA and have the same path plus `.fai`:
+Create a FASTA index for each draft reference: `draft` in haploid mode or both `hap1` and `hap2` in diploid mode. Place each `.fai` beside its FASTA. For BGZF-compressed references (`.fa.gz`/`.fasta.gz`), also provide the matching `.gzi` beside the FASTA; the workflow stages both indexes for tools that need indexed access:
 
 ```bash
 samtools faidx /data/draft.fa
 samtools faidx /data/hap1.fa
 samtools faidx /data/hap2.fa
+```
+
+For a compressed reference, create both indexes with samtools, for example:
+
+```bash
+samtools faidx /data/hap1.fa.gz
+ls -l /data/hap1.fa.gz.fai /data/hap1.fa.gz.gzi
 ```
 
 Training also needs a truth assembly. Use the draft as REF and the known correct assembly as QRY. SyRI works best when corresponding chromosomes have matching contig names, so make the reference and truth FASTA headers consistent. The truth FASTA does not need a `.fai`; the truth stage creates a task-local index for its staged REF.
@@ -98,6 +105,9 @@ Common parameters:
 | `hap1`, `hap2` | Diploid draft haplotype assemblies; use these instead of `draft` |
 | `wgs` | Paired WGS FASTQ file, glob, or directory; required in every mode |
 | `hifi`, `ont` | HiFi and/or ONT FASTQ file, glob, or directory; at least one is required |
+| `haplotype_reads` | Split reads by haplotype in diploid mode; defaults to `false`, sending original reads to both haplotype branches |
+| `haplotyping_method` | Read assignment when `haplotype_reads` is `true`: `alignment` (default) or `piga` |
+| `phase_vcf`, `phase_reference` | Required with `haplotype_reads: true` and `haplotyping_method: "piga"`; externally phased VCF and the exact FASTA coordinate reference it uses |
 | `outdir` | Results directory; defaults to `results` |
 | `ml_threshold` | Prediction probability threshold from 0 to 1; defaults to `0.5` |
 
@@ -105,8 +115,7 @@ Prediction model parameters:
 
 | Ploidy | Parameters |
 | --- | --- |
-| Haploid | `ml_model`: path to the required CatBoost `.cbm` file |
-| Diploid | Use one shared `ml_model`, or provide both `ml_model_hap1` and `ml_model_hap2` |
+| Haploid or diploid | `ml_model`: one required CatBoost `.cbm` file. In diploid prediction, this same model is applied to both haplotypes. |
 
 Training truth parameters:
 
@@ -154,7 +163,30 @@ nextflow run scripts/MetaPolisher.nf \
 
 For a Slurm environment, replace `-profile local` with `-profile slurm` and add `-with-docker` if Docker is the runtime available on your compute nodes. The current container check uses the Docker CLI and expects the configured images to be available to compute nodes. Clusters that prohibit Docker need a site-specific Apptainer/Singularity setup and a matching container check.
 
-Example diploid prediction with different models for each haplotype:
+#### Diploid prediction
+
+Supply two draft haplotype assemblies instead of `draft`. By default, the workflow sends original WGS, HiFi, and ONT reads directly to both haplotype branches and aligns them to the matching assemblies. Set `haplotype_reads` to `true` to split reads by haplotype first. The workflow then runs caller/annotation and ML steps for hap1 and hap2. Both haplotypes are scored with the one model specified by `ml_model`.
+
+#### PIGA-style read phasing
+
+Set `haplotype_reads` to `true` and `haplotyping_method` to `piga` to start from the ordinary WGS and long-read FASTQs. The workflow maps WGS to `phase_reference`, calls candidate variants with DeepVariant, maps ONT (or HiFi when ONT is absent), phases those variants with WhatsHap, corrects the phase orientation against `phase_vcf`, then haplotags and splits WGS plus all supplied long-read FASTQs. This route runs in diploid mode and requires a phased anchor VCF in the same coordinate system as `phase_reference`, including matching contig names. Its phased allele order must agree with the `hap1`/`hap2` labels of the draft assemblies so the read groups align to the matching drafts.
+
+```json
+{
+  "ploidy": "diploid",
+  "hap1": "/data/hap1.fa",
+  "hap2": "/data/hap2.fa",
+  "wgs": ["/data/sample_R1.fastq.gz", "/data/sample_R2.fastq.gz"],
+  "ont": "/data/sample_ont.fastq.gz",
+  "haplotyping_method": "piga",
+  "phase_reference": "/data/personal_reference.fa",
+  "phase_vcf": "/piga/c6_draft_assembly/sample_assembly/sample/sample.personal.shapeit.vcf.gz"
+}
+```
+
+PIGA's default sample-level phased VCF source is `c4_phase_snv/sample_vcf/{sample}/{sample}.shapeit.vcf.gz` (configurable in PIGA as `sample_phased_vcf`). Its draft-assembly workflow lifts that phase set to the personal reference as `c6_draft_assembly/sample_assembly/{sample}/{sample}.personal.shapeit.vcf.gz`; this lifted VCF is the switch-correction anchor to pass as `phase_vcf`. PIGA writes the corrected phase to `c6_draft_assembly/sample_assembly/{sample}/{sample}.personal.merge.phase.switch_correct.vcf.gz`, then the tagged BAM to `c6_draft_assembly/sample_assembly/{sample}/{sample}.ont.haplotagged.bam`. Use a VCF whose REF alleles and coordinates match the `phase_reference` FASTA you provide. For a compressed reference, place its `.fai` and `.gzi` beside the FASTA; for a compressed VCF, provide a BGZF-compressed `.vcf.gz`. MetaPolisher recreates the read-phasing steps; it does not consume PIGA's already-tagged BAM. Rebuild the alignment container after enabling the PIGA route so it includes WhatsHap.
+
+Example diploid prediction:
 
 ```json
 {
@@ -164,13 +196,22 @@ Example diploid prediction with different models for each haplotype:
   "hap2": "/data/hap2.fa",
   "wgs": "/data/wgs/*.fastq.gz",
   "hifi": "/data/hifi/*.fastq.gz",
-  "ml_model_hap1": "/models/hap1.cbm",
-  "ml_model_hap2": "/models/hap2.cbm",
+  "ml_model": "/models/metapolisher.cbm",
   "outdir": "results"
 }
 ```
 
-In diploid mode, the workflow assigns WGS and long reads to haplotypes before alignment and runs the final ML stage separately on hap1 and hap2. HiFi is preferred by tools that accept either long-read type; NextPolish2 runs only when HiFi is supplied, while Pepper and Medaka run only when ONT is supplied.
+Run with the same command, using this JSON as `params.json`. For example:
+
+```bash
+nextflow run scripts/MetaPolisher.nf \
+  -c scripts/nextflow.config \
+  -profile slurm \
+  -params-file params.json \
+  -resume
+```
+
+For training, use the same `hap1`/`hap2` and read parameters, and provide one matching truth FASTA per haplotype as shown below. HiFi is preferred by tools that accept either long-read type; NextPolish2 runs only when HiFi is supplied, while Pepper and Medaka run only when ONT is supplied.
 
 ### 5. Train a model
 
@@ -206,7 +247,7 @@ Run it with the same Nextflow command, using the training params file. For diplo
 }
 ```
 
-Diploid training writes one model for each haplotype. Use those files later with `ml_model_hap1` and `ml_model_hap2` in diploid prediction. The workflow needs at least one enabled VCF-producing caller. For training, each class must have at least three candidate variants so the script can create stratified train, validation, and test splits.
+Diploid training currently writes one model for each haplotype under `ml_train/hap1/` and `ml_train/hap2/`. Prediction accepts only one `ml_model` path and applies that model to both haplotypes; choose the trained `.cbm` model you want to use. Training itself does not take `ml_model`. The workflow needs at least one enabled VCF-producing caller. For training, each class must have at least three candidate variants so the script can create stratified train, validation, and test splits.
 
 ### 6. Select tools and supply precomputed annotations
 
@@ -223,7 +264,7 @@ All tool flags default to `true`. Disable tools independently in the params JSON
 | `run_cutesv` | cuteSV calling | Runs separately for each supplied long-read platform |
 | `run_flagger` | Flagger BED annotation | If disabled, provide a precomputed BED |
 | `run_merqury` | Merqury BED annotation | If disabled, provide a precomputed BED |
-| `run_medaka` | Medaka polishing | Runs only with ONT |
+| `run_medaka` | Medaka polishing and VCF generation from its polished consensus | Runs only with ONT; its VCF is included in ML inputs |
 
 Example: disable PEPPER, cuteSV, and Medaka:
 
@@ -237,7 +278,7 @@ Example: disable PEPPER, cuteSV, and Medaka:
 
 The same booleans can be passed on the Nextflow command line, for example `--run_pepper false --run_cutesv false --run_medaka false`.
 
-At least one applicable VCF-producing stage must remain enabled: DeepVariant, PEPPER with ONT, Original T2T, NextPolish2 with HiFi, Sniffles, or cuteSV. `run_auto_polish` and `run_medaka` produce polishing outputs but do not add VCFs to the final ML feature set. If Flagger or Merqury is disabled, provide its BED because both tracks are used by the ML script:
+At least one applicable VCF-producing stage must remain enabled: DeepVariant, PEPPER with ONT, Original T2T, NextPolish2 with HiFi, Medaka with ONT, Sniffles, or cuteSV. `run_auto_polish` produces polishing output but does not add a VCF to the final ML feature set. If Flagger or Merqury is disabled, provide its BED because both tracks are used by the ML script:
 
 ```json
 {

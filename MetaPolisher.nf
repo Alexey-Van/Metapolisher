@@ -85,6 +85,16 @@ include { MERGE_READS as MERGE_WGS_R2 } from './modules/merge_reads'
 include { HAPLOTYPE_READS_HIFI } from './modules/haplotype_reads'
 include { HAPLOTYPE_READS_ONT  } from './modules/haplotype_reads'
 include { HAPLOTYPE_READS_WGS  } from './modules/haplotype_reads'
+include {
+    PIGA_ALIGN_WGS;
+    PIGA_ALIGN_LONG as PIGA_ALIGN_LONG_PHASE;
+    PIGA_ALIGN_LONG as PIGA_ALIGN_LONG_HIFI;
+    PIGA_CALL_PHASE_VARIANTS;
+    PIGA_PHASE_AND_SWITCH_CORRECT;
+    PIGA_HAPLOTAG_SPLIT_WGS;
+    PIGA_HAPLOTAG_SPLIT_LONG as PIGA_HAPLOTAG_SPLIT_LONG_HIFI;
+    PIGA_HAPLOTAG_SPLIT_LONG as PIGA_HAPLOTAG_SPLIT_LONG_ONT
+} from './modules/piga_haplotype'
 
 
 // Принимает файл, glob или ДИРЕКТОРИЮ с ридами и возвращает канал файлов.
@@ -158,18 +168,26 @@ workflow {
     if (!(params.ploidy in ['haploid', 'diploid'])) {
         error "ERROR: --ploidy must be haploid or diploid"
     }
+    haplotyping_method = params.haplotyping_method?.toString()?.toLowerCase() ?: 'alignment'
+    haplotype_reads = as_bool(params.haplotype_reads)
+    if (!(haplotyping_method in ['alignment', 'piga'])) {
+        error "ERROR: --haplotyping_method must be alignment or piga"
+    }
+    if (haplotype_reads && haplotyping_method == 'piga') {
+        if (params.ploidy != 'diploid') error "ERROR: PIGA read phasing requires --ploidy diploid"
+        if (!params.phase_vcf || !params.phase_reference) {
+            error "ERROR: PIGA read phasing requires --phase_vcf and --phase_reference"
+        }
+    }
     def ml_threshold = params.ml_threshold.toString().toDouble()
     if (workflow_mode == 'predict' && (ml_threshold < 0 || ml_threshold > 1)) {
         error "ERROR: --ml_threshold must be between 0 and 1"
     }
     if (workflow_mode == 'predict') {
-        model_paths = params.ploidy == 'diploid' ?
-            [params.ml_model_hap1 ?: params.ml_model, params.ml_model_hap2 ?: params.ml_model] :
-            [params.ml_model]
-        if (model_paths.any { !it }) {
-            error "ERROR: prediction requires --ml_model (or both haplotype-specific model paths)"
+        if (!params.ml_model) {
+            error "ERROR: prediction requires --ml_model"
         }
-        if (model_paths.any { !it.toString().toLowerCase().endsWith('.cbm') }) {
+        if (!params.ml_model.toString().toLowerCase().endsWith('.cbm')) {
             error "ERROR: model paths must point to CatBoost .cbm files"
         }
     } else if (params.ploidy == 'haploid') {
@@ -187,6 +205,7 @@ workflow {
 
     containers_to_check = [params.mapping_container, params.ml_container]
     if (run_deepvariant) containers_to_check << params.deepvariant_container
+    if (haplotype_reads && haplotyping_method == 'piga') containers_to_check << params.deepvariant_container
     if (run_pepper && params.ont) containers_to_check << params.pepper_container
     if (run_original_t2t || run_auto_polish ||
         (run_nextpolish2 && params.hifi) || (run_medaka && params.ont) || run_merqury) {
@@ -200,13 +219,7 @@ workflow {
     ml_script = Channel.value(file("${baseDir}/scripts/vcf_catboost.py", checkIfExists: true))
     truth_script = Channel.value(file("${baseDir}/scripts/truth_paftools_syri.sh", checkIfExists: true))
     if (workflow_mode == 'predict') {
-        if (params.ploidy == 'diploid') {
-            model_path_hap1 = params.ml_model_hap1 ?: params.ml_model
-            model_path_hap2 = params.ml_model_hap2 ?: params.ml_model
-            ml_model_hap1 = Channel.value(file(model_path_hap1, checkIfExists: true))
-            ml_model_hap2 = Channel.value(file(model_path_hap2, checkIfExists: true))
-        } else {
-            ml_model = Channel.value(file(params.ml_model, checkIfExists: true))
+        ml_model = Channel.value(file(params.ml_model, checkIfExists: true))
         }
     }
 
@@ -299,6 +312,69 @@ workflow {
                 checkIfExists: true
             )
         )
+        if (params.hifi) hifi_reads = reads_channel(params.hifi).collect()
+        if (params.ont)  ont_reads  = reads_channel(params.ont).collect()
+
+        if (haplotype_reads && haplotyping_method == 'piga') {
+            phase_reference = Channel.value(file(params.phase_reference, checkIfExists: true))
+            phase_reference_indexes = reference_indexes(params.phase_reference)
+            anchor_phase_vcf = Channel.value(file(params.phase_vcf, checkIfExists: true))
+            switch_correct_script = Channel.value(
+                file("${baseDir}/scripts/correct_phase_switches.py", checkIfExists: true)
+            )
+            haplotag_splitter = Channel.value(
+                file("${baseDir}/scripts/split_haplotagged_reads.py", checkIfExists: true)
+            )
+
+            piga_wgs = PIGA_ALIGN_WGS(
+                ready, phase_reference, phase_reference_indexes, wgs_r1_raw, wgs_r2_raw
+            )
+            piga_phase_platform = params.ont ? 'ont' : 'hifi'
+            piga_phase_reads = params.ont ? ont_reads : hifi_reads
+            piga_long = PIGA_ALIGN_LONG_PHASE(
+                ready, phase_reference, phase_reference_indexes, piga_phase_reads, piga_phase_platform
+            )
+            piga_candidates = PIGA_CALL_PHASE_VARIANTS(
+                ready, phase_reference, phase_reference_indexes, piga_wgs.bam, piga_wgs.bai
+            )
+            piga_phase = PIGA_PHASE_AND_SWITCH_CORRECT(
+                ready, phase_reference, phase_reference_indexes,
+                piga_candidates.vcf, anchor_phase_vcf, piga_long.bam, piga_long.bai,
+                switch_correct_script
+            )
+            PIGA_HAPLOTAG_SPLIT_WGS(
+                ready, phase_reference, phase_reference_indexes, piga_phase.vcf, piga_phase.tbi,
+                piga_wgs.bam, piga_wgs.bai, wgs_r1_raw, wgs_r2_raw, haplotag_splitter
+            )
+            wgs_hap1_r1 = PIGA_HAPLOTAG_SPLIT_WGS.out.hap1.map { it[1] }
+            wgs_hap1_r2 = PIGA_HAPLOTAG_SPLIT_WGS.out.hap1.map { it[2] }
+            wgs_hap2_r1 = PIGA_HAPLOTAG_SPLIT_WGS.out.hap2.map { it[1] }
+            wgs_hap2_r2 = PIGA_HAPLOTAG_SPLIT_WGS.out.hap2.map { it[2] }
+
+            if (params.ont) {
+                PIGA_HAPLOTAG_SPLIT_LONG_ONT(
+                    ready, phase_reference, phase_reference_indexes, piga_phase.vcf, piga_phase.tbi,
+                    piga_long.bam, piga_long.bai, ont_reads, haplotag_splitter, 'ont'
+                )
+                ont_hap1 = PIGA_HAPLOTAG_SPLIT_LONG_ONT.out.hap1.map { it[1] }
+                ont_hap2 = PIGA_HAPLOTAG_SPLIT_LONG_ONT.out.hap2.map { it[1] }
+            }
+            if (params.hifi) {
+                if (params.ont) {
+                    piga_hifi = PIGA_ALIGN_LONG_HIFI(
+                        ready, phase_reference, phase_reference_indexes, hifi_reads, 'hifi'
+                    )
+                } else {
+                    piga_hifi = piga_long
+                }
+                PIGA_HAPLOTAG_SPLIT_LONG_HIFI(
+                    ready, phase_reference, phase_reference_indexes, piga_phase.vcf, piga_phase.tbi,
+                    piga_hifi.bam, piga_hifi.bai, hifi_reads, haplotag_splitter, 'hifi'
+                )
+                hifi_hap1 = PIGA_HAPLOTAG_SPLIT_LONG_HIFI.out.hap1.map { it[1] }
+                hifi_hap2 = PIGA_HAPLOTAG_SPLIT_LONG_HIFI.out.hap2.map { it[1] }
+            }
+        }
 
 
         // -------------------------------------------------------------------
@@ -307,53 +383,64 @@ workflow {
 
         if (params.hifi) {
 
-            hifi_reads = reads_channel(params.hifi).collect()
-
-            HAPLOTYPE_READS_HIFI(
-                hap1,
-                hap2,
-                classifier,
-                hifi_reads
-            )
-
-            hifi_hap1 = HAPLOTYPE_READS_HIFI.out.hap1.map { it[1] }
-            hifi_hap2 = HAPLOTYPE_READS_HIFI.out.hap2.map { it[1] }
+            if (haplotype_reads && haplotyping_method == 'alignment') {
+                HAPLOTYPE_READS_HIFI(
+                    hap1,
+                    hap2,
+                    classifier,
+                    hifi_reads
+                )
+                hifi_hap1 = HAPLOTYPE_READS_HIFI.out.hap1.map { it[1] }
+                hifi_hap2 = HAPLOTYPE_READS_HIFI.out.hap2.map { it[1] }
+            }
 
         }
 
 
         if (params.ont) {
 
-            ont_reads = reads_channel(params.ont).collect()
-
-            HAPLOTYPE_READS_ONT(
-                hap1,
-                hap2,
-                classifier,
-                ont_reads
-            )
-
-            ont_hap1 = HAPLOTYPE_READS_ONT.out.hap1.map { it[1] }
-            ont_hap2 = HAPLOTYPE_READS_ONT.out.hap2.map { it[1] }
+            if (haplotype_reads && haplotyping_method == 'alignment') {
+                HAPLOTYPE_READS_ONT(
+                    hap1,
+                    hap2,
+                    classifier,
+                    ont_reads
+                )
+                ont_hap1 = HAPLOTYPE_READS_ONT.out.hap1.map { it[1] }
+                ont_hap2 = HAPLOTYPE_READS_ONT.out.hap2.map { it[1] }
+            }
         }
 
 
-        HAPLOTYPE_READS_WGS(
-            hap1,
-            hap2,
-            classifier,
-            wgs_r1_raw,
-            wgs_r2_raw
-        )
+        if (haplotype_reads && haplotyping_method == 'alignment') {
+            HAPLOTYPE_READS_WGS(
+                hap1,
+                hap2,
+                classifier,
+                wgs_r1_raw,
+                wgs_r2_raw
+            )
+            wgs_hap1_r1 = HAPLOTYPE_READS_WGS.out.hap1.map { it[1] }
+            wgs_hap1_r2 = HAPLOTYPE_READS_WGS.out.hap1.map { it[2] }
+            wgs_hap2_r1 = HAPLOTYPE_READS_WGS.out.hap2.map { it[1] }
+            wgs_hap2_r2 = HAPLOTYPE_READS_WGS.out.hap2.map { it[2] }
+        }
 
-        // ИСПРАВЛЕНО: раньше было wgs_hap1.r1 на канале (так нельзя) —
-        // теперь отдельные каналы R1 / R2 для каждого haplotype.
-
-        wgs_hap1_r1 = HAPLOTYPE_READS_WGS.out.hap1.map { it[1] }
-        wgs_hap1_r2 = HAPLOTYPE_READS_WGS.out.hap1.map { it[2] }
-
-        wgs_hap2_r1 = HAPLOTYPE_READS_WGS.out.hap2.map { it[1] }
-        wgs_hap2_r2 = HAPLOTYPE_READS_WGS.out.hap2.map { it[2] }
+        // Default: send the original reads directly to both haplotype branches.
+        if (!haplotype_reads) {
+            wgs_hap1_r1 = wgs_r1_raw
+            wgs_hap1_r2 = wgs_r2_raw
+            wgs_hap2_r1 = wgs_r1_raw
+            wgs_hap2_r2 = wgs_r2_raw
+            if (params.hifi) {
+                hifi_hap1 = hifi_reads
+                hifi_hap2 = hifi_reads
+            }
+            if (params.ont) {
+                ont_hap1 = ont_reads
+                ont_hap2 = ont_reads
+            }
+        }
 
 
         // -------------------------------------------------------------------
@@ -794,6 +881,10 @@ workflow {
             ml_vcf_channels_hap1 << np2_hap1.vcf
             ml_vcf_channels_hap2 << np2_hap2.vcf
         }
+        if (run_medaka && params.ont) {
+            ml_vcf_channels_hap1 << medaka_hap1.vcf
+            ml_vcf_channels_hap2 << medaka_hap2.vcf
+        }
         if (run_sniffles && params.hifi) {
             ml_vcf_channels_hap1 << sniffles_hifi_hap1.vcf
             ml_vcf_channels_hap2 << sniffles_hifi_hap2.vcf
@@ -825,11 +916,11 @@ workflow {
             )
         } else {
             ML_PREDICT_H1(
-                ready, ml_script, ml_model_hap1, ml_vcfs_hap1,
+                ready, ml_script, ml_model, ml_vcfs_hap1,
                 flagger_hap1_bed, merqury_bed_hap1, "hap1"
             )
             ML_PREDICT_H2(
-                ready, ml_script, ml_model_hap2, ml_vcfs_hap2,
+                ready, ml_script, ml_model, ml_vcfs_hap2,
                 flagger_hap2_bed, merqury_bed_hap2, "hap2"
             )
         }
@@ -1133,6 +1224,7 @@ workflow {
         if (run_pepper && params.ont) ml_vcf_channels << pepper.vcf
         if (run_original_t2t) ml_vcf_channels << original_t2t.vcf
         if (run_nextpolish2 && params.hifi) ml_vcf_channels << np2.vcf
+        if (run_medaka && params.ont) ml_vcf_channels << medaka.vcf
         if (run_sniffles && params.hifi) ml_vcf_channels << sniffles_hifi.vcf
         if (run_sniffles && params.ont) ml_vcf_channels << sniffles_ont.vcf
         if (run_cutesv && params.hifi) ml_vcf_channels << cutesv_hifi.vcf
