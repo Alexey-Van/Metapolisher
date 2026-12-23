@@ -221,7 +221,6 @@ workflow {
     if (workflow_mode == 'predict') {
         ml_model = Channel.value(file(params.ml_model, checkIfExists: true))
         }
-    }
 
 
     // -----------------------------------------------------------------------
@@ -428,10 +427,27 @@ workflow {
 
         // Default: send the original reads directly to both haplotype branches.
         if (!haplotype_reads) {
-            wgs_hap1_r1 = wgs_r1_raw
-            wgs_hap1_r2 = wgs_r2_raw
-            wgs_hap2_r1 = wgs_r1_raw
-            wgs_hap2_r2 = wgs_r2_raw
+            // ALIGN_WGS accepts one R1 and one R2 path. Collapse multiple
+            // matched lanes before sending the same read pair to both drafts.
+            diploid_wgs_lane_routes = wgs_pairs.branch {
+                multiple: it[0].size() > 1
+                single: it[0].size() == 1
+            }
+            diploid_wgs_r1_single = diploid_wgs_lane_routes.single.map { pair -> pair[0][0] }
+            diploid_wgs_r2_single = diploid_wgs_lane_routes.single.map { pair -> pair[1][0] }
+            diploid_wgs_r1_merged = MERGE_WGS_R1(
+                diploid_wgs_lane_routes.multiple.map { pair -> tuple("wgs_R1", pair[0]) }
+            )
+            diploid_wgs_r2_merged = MERGE_WGS_R2(
+                diploid_wgs_lane_routes.multiple.map { pair -> tuple("wgs_R2", pair[1]) }
+            )
+            diploid_wgs_r1 = mix_channels([diploid_wgs_r1_single, diploid_wgs_r1_merged])
+            diploid_wgs_r2 = mix_channels([diploid_wgs_r2_single, diploid_wgs_r2_merged])
+
+            wgs_hap1_r1 = diploid_wgs_r1
+            wgs_hap1_r2 = diploid_wgs_r2
+            wgs_hap2_r1 = diploid_wgs_r1
+            wgs_hap2_r2 = diploid_wgs_r2
             if (params.hifi) {
                 hifi_hap1 = hifi_reads
                 hifi_hap2 = hifi_reads
