@@ -179,9 +179,11 @@ workflow {
             error "ERROR: PIGA read phasing requires --phase_vcf and --phase_reference"
         }
     }
-    def ml_threshold = params.ml_threshold.toString().toDouble()
-    if (workflow_mode == 'predict' && (ml_threshold < 0 || ml_threshold > 1)) {
-        error "ERROR: --ml_threshold must be between 0 and 1"
+    if (workflow_mode == 'predict' && params.ml_threshold != null) {
+        def ml_threshold = params.ml_threshold.toString().toDouble()
+        if (ml_threshold < 0 || ml_threshold > 1) {
+            error "ERROR: --ml_threshold must be between 0 and 1"
+        }
     }
     if (workflow_mode == 'predict') {
         if (!params.ml_model) {

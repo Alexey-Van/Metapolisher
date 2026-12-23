@@ -42,6 +42,8 @@ def save_hyperparam_results(results, path="hyperparam_results.tsv"):
     results — список словарей вида:
         {
             "params": {...},
+            "f1": float,
+            "precision": float,
             "recall": float,
             "threshold": float,
             "model": CatBoostClassifier
@@ -51,6 +53,8 @@ def save_hyperparam_results(results, path="hyperparam_results.tsv"):
 
     for r in results:
         row = {
+            "f1": r["f1"],
+            "precision": r["precision"],
             "recall": r["recall"],
             "threshold": r["threshold"]
         }
@@ -65,7 +69,7 @@ def save_hyperparam_results(results, path="hyperparam_results.tsv"):
         df = pd.DataFrame(rows)
     else:
         df = pd.DataFrame(columns=[
-            "recall", "threshold"
+            "f1", "precision", "recall", "threshold"
         ])
     df.to_csv(path, sep="\t", index=False)
     print(f"Saved hyperparameter search results to {path}")
@@ -636,6 +640,19 @@ def predict_with_catboost(args):
     model = CatBoostClassifier()
     model.load_model(args.ml_model)
 
+    stored_threshold = model.get_metadata().get("validation_f1_threshold")
+    if args.threshold is not None:
+        threshold = args.threshold
+        threshold_source = "command line override"
+    elif stored_threshold is not None:
+        threshold = float(stored_threshold)
+        threshold_source = "training validation F1"
+    else:
+        raise ValueError(
+            "The model does not contain a validation-optimized threshold. "
+            "Retrain it with this version or pass --threshold explicitly."
+        )
+
     excluded = {
         "TRUE_VARIANT", "CHROM", "POS", "END", "REF", "ALT",
         "SVTYPE", "SVTYPE_NORM"
@@ -665,8 +682,8 @@ def predict_with_catboost(args):
     # The current model's training path emits filtered SNVs. SV calls remain
     # available in the feature table and can be enabled in a future model.
     df_snv = df[df["SVTYPE"].apply(normalize_svtype) == "SNV"]
-    write_vcf(df_snv, args.vcfs, vcf_path, args.threshold, "ML_PROB")
-    print(f"Saved {vcf_path} (probability threshold: {args.threshold})")
+    write_vcf(df_snv, args.vcfs, vcf_path, threshold, "ML_PROB")
+    print(f"Saved {vcf_path} (probability threshold: {threshold:.6f}; {threshold_source})")
 
 
 # ------------------------------------------------------------
@@ -803,32 +820,38 @@ def main(args):
         # вероятности на валидации
         val_prob = model.predict_proba(X_val)[:, 1]
 
-        # подбор threshold под precision >= 0.9
+        # Select the probability threshold that maximizes F1 on validation.
         precision, recall, thresholds = precision_recall_curve(y_val, val_prob)
+        f1_values = 2 * precision[:-1] * recall[:-1] / np.maximum(
+            precision[:-1] + recall[:-1], np.finfo(float).eps
+        )
+        best_f1 = float(np.max(f1_values))
+        # On an F1 tie, use the larger threshold to favor fewer false positives.
+        best_idx = int(np.flatnonzero(np.isclose(f1_values, best_f1))[-1])
+        best_threshold = float(thresholds[best_idx])
+        best_precision = float(precision[best_idx])
+        best_recall = float(recall[best_idx])
 
-        target_precision = 0.99
-        best_recall = 0
-        best_threshold = 0
-
-        for p, r, t in zip(precision, recall, np.append(thresholds, 1.0)):
-            if p >= target_precision and r > best_recall:
-                best_recall = r
-                best_threshold = t
-
-        print(f"target_precision = {target_precision}, best_recall = {best_recall}, best_threshold = {best_threshold}")
+        print(
+            f"validation_best_f1 = {best_f1:.6f}, "
+            f"precision = {best_precision:.6f}, recall = {best_recall:.6f}, "
+            f"threshold = {best_threshold:.6f}"
+        )
         fi = model.get_feature_importance(prettified=True)
         print(fi.head(8))
 
         results.append({
             "params": params,
             "model": model,
+            "f1": best_f1,
+            "precision": best_precision,
             "recall": best_recall,
             "threshold": best_threshold
         })
     
     save_hyperparam_results(results, f"{args.prefix}_hyperparams.tsv")
 
-    best_result = max(results, key=lambda x: x["recall"])
+    best_result = max(results, key=lambda x: x["f1"])
 
     print("Лучшая модель:", best_result["params"])
 
@@ -856,6 +879,8 @@ def main(args):
 
     write_vcf(df_snv_sub, args.vcfs, f"{args.prefix}.one_model.vcf", best_result["threshold"], "ML_PROB")
 
+    best_result["model"].get_metadata()["validation_f1_threshold"] = str(best_result["threshold"])
+    best_result["model"].get_metadata()["validation_f1"] = str(best_result["f1"])
     best_result["model"].save_model(f"model_{args.prefix}.cbm")
 
     print("Model training and prediction complete.")
@@ -957,7 +982,12 @@ if __name__=="__main__":
     p.add_argument("--vcfs",nargs="+",required=True)
     p.add_argument("--truth_vcf")
     p.add_argument("--ml_model", help="Pre-trained CatBoost .cbm model for predict mode")
-    p.add_argument("--threshold", type=float, default=0.5)
+    p.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional prediction threshold override; default uses the value selected by validation F1 during training",
+    )
     p.add_argument("--merfin_pass_vcf")
     p.add_argument("--merfin_scores_bed")
     p.add_argument("--merqury")

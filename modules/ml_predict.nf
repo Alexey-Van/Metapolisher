@@ -21,6 +21,7 @@ process ML_PREDICT {
 
     script:
     def vcf_args = vcfs.collect { it.toString() }.join(' ')
+    def threshold_arg = params.ml_threshold == null ? "" : "--threshold ${params.ml_threshold}"
 
     """
     set -euo pipefail
@@ -31,7 +32,7 @@ process ML_PREDICT {
         --flagger ${flagger_bed} \
         --merqury ${merqury_bed} \
         --ml_model ${model} \
-        --threshold ${params.ml_threshold} \
+        ${threshold_arg} \
         --prefix ${prefix} \
         --out_vcf ${prefix}.ml.vcf \
         --out_table ${prefix}.ml.variants.tsv

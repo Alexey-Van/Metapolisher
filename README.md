@@ -109,7 +109,7 @@ Common parameters:
 | `haplotyping_method` | Read assignment when `haplotype_reads` is `true`: `alignment` (default) or `piga` |
 | `phase_vcf`, `phase_reference` | Required with `haplotype_reads: true` and `haplotyping_method: "piga"`; externally phased VCF and the exact FASTA coordinate reference it uses |
 | `outdir` | Results directory; defaults to `results` |
-| `ml_threshold` | Prediction probability threshold from 0 to 1; defaults to `0.5` |
+| `ml_threshold` | Optional prediction threshold override from 0 to 1. By default, prediction uses the threshold that maximized F1 on the training validation split and was stored in the CatBoost model. |
 
 Prediction model parameters:
 
@@ -137,7 +137,6 @@ Example haploid prediction with WGS, HiFi, and ONT:
   "hifi": "/data/hifi/*.fastq.gz",
   "ont": "/data/ont/*.fastq.gz",
   "ml_model": "/models/metapolisher.cbm",
-  "ml_threshold": 0.5,
   "outdir": "results"
 }
 ```
@@ -293,7 +292,7 @@ For diploid mode, use `flagger_bed_hap1`, `flagger_bed_hap2`, `merqury_bed_hap1`
 
 Precomputed BED files must use contig names and coordinates for the matching draft or haplotype REF. Keep the VCF-producing tools and BED annotation sources consistent between training and prediction where possible, so the model receives comparable feature columns.
 
-You can also override params on the command line, for example `--outdir results_run2` or `--ml_threshold 0.7`. The JSON file is more convenient for recording a complete run configuration.
+During training, the workflow selects the threshold that maximizes F1 on the validation split and stores it in the `.cbm` model. Prediction reads that value automatically, so `ml_threshold` is normally omitted. Set `ml_threshold` (or `--ml_threshold` on the command line) only to override the stored threshold. Models trained before this behavior was added do not contain a validation threshold; retrain them or provide an explicit override.
 
 ### 7. Find and interpret results
 
